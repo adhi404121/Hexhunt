@@ -26,6 +26,9 @@ It is inspired by modular security frameworks and CVE intelligence maps, but the
 - Sensitive path status checks in deep mode, without storing file bodies
 - Common TCP ports in deep or port mode
 - Subdomains from certificate transparency in deep or subdomain mode
+- Live CVE feed, latest CVEs from NVD ranked with CVSS, CISA KEV and EPSS, alone or after a hunt
+- Subdomain map, certificate transparency subdomains as a tree with resolved addresses
+- Screenshot report card, a shareable PNG summary, SVG when Pillow is not installed
 - Terminal, JSON, Markdown and HTML reports
 - A simple risk score from 0 to 100
 
@@ -42,6 +45,22 @@ CVE matches are leads, not proof. A product name or version found in a page can 
 - No third party Python packages
 
 ## Installation
+
+### One click install
+
+Linux and macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adhi404121/Hexhunt/main/install.sh | bash
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/adhi404121/Hexhunt/main/install.ps1 | iex
+```
+
+The installer uses pipx when available, otherwise pip for your user, then verifies with `hexhunt --version`.
 
 ### Option 1, pipx
 
@@ -127,6 +146,26 @@ Only add subdomain discovery:
 hexhunt https://your-lab.example --subdomains
 ```
 
+Subdomain map with resolved addresses:
+
+```bash
+hexhunt https://your-lab.example --subdomain-map
+```
+
+Live CVE feed, latest CVEs with CVSS, KEV and EPSS:
+
+```bash
+hexhunt --feed
+hexhunt --feed --feed-days 7 --keyword wordpress --md feed.md
+hexhunt https://your-lab.example --feed
+```
+
+Screenshot report card to share:
+
+```bash
+hexhunt https://your-lab.example --deep --feed --screenshot report.png
+```
+
 ## Command options
 
 ```text
@@ -141,6 +180,12 @@ hexhunt URL [options]
 --json PATH     Save JSON report
 --md PATH       Save Markdown report
 --html PATH     Save HTML report
+--feed          Live CVE feed from NVD with KEV and EPSS
+--feed-days N   Feed window in days, default 2
+--feed-limit N  Max feed entries, default 20
+--keyword WORD  Feed keyword, for example wordpress
+--subdomain-map Subdomain tree with resolved addresses
+--screenshot P  Save screenshot report card, PNG or SVG
 --quiet         Hide the banner
 --version       Show version
 ```
@@ -196,6 +241,8 @@ pytest -q
 ## Project structure
 
 ```text
+install.sh     One click install, Linux and macOS
+install.ps1    One click install, Windows
 hexhunt/
   cli.py       Terminal interface
   core.py      Hunting engine, fingerprinting, CVE intelligence and reports

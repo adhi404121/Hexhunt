@@ -2,7 +2,7 @@
 from __future__ import annotations
 import concurrent.futures, hashlib, html, ipaddress, json, re, socket, ssl, time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
@@ -182,9 +182,9 @@ def cve_intel(techs:list[Tech],timeout:float=15,limit:int=8):
     findings.sort(key=lambda f:(f.kev,f.cvss or 0,f.epss or 0),reverse=True)
     return findings
 
-def hunt(raw_url:str,deep:bool=False,timeout:float=10,threads:int=12,cve:bool=True,ports:bool=False,subdomains:bool=False):
+def hunt(raw_url:str,deep:bool=False,timeout:float=10,threads:int=12,cve:bool=True,ports:bool=False,subdomains:bool=False,subdomain_map_flag:bool=False):
     url=normalize_url(raw_url); p=urlparse(url); host=p.hostname or ""
-    result={"target":url,"host":host,"started_at":datetime.now(timezone.utc).isoformat(),"dns":dns_info(host),"tls":{},"http":{},"technologies":[],"open_ports":[],"subdomains":[],"endpoints":[],"parameters":[],"forms":[],"findings":[],"score":100}
+    result={"target":url,"host":host,"started_at":datetime.now(timezone.utc).isoformat(),"dns":dns_info(host),"tls":{},"http":{},"technologies":[],"open_ports":[],"subdomains":[],"subdomain_map":{},"endpoints":[],"parameters":[],"forms":[],"findings":[],"score":100}
     findings=[]
     if p.scheme=="https": result["tls"]=tls_info(host,p.port or 443,timeout)
     resp=fetch(url,timeout=timeout)
@@ -266,7 +266,9 @@ def hunt(raw_url:str,deep:bool=False,timeout:float=10,threads:int=12,cve:bool=Tr
     for op in result["open_ports"]:
         if op["port"] in (23,445,3306,3389,5432,6379,27017):
             findings.append(Finding(f"PORT-{op['port']}","Sensitive service port open", "medium","Network",f"{op['port']}/{op['service']} open","Restrict with firewall or VPN unless public access is intentional.",host))
-    if subdomains or deep: result["subdomains"]=crtsh_subdomains(host)
+    if subdomains or deep or subdomain_map_flag:
+        result["subdomains"]=crtsh_subdomains(host)
+        result["subdomain_map"]=build_subdomain_map(host,result["subdomains"])
     if cve and techs:
         try: findings.extend(cve_intel(techs,timeout=max(timeout,12)))
         except Exception as e: findings.append(Finding("CVE-INTEL-ERROR","CVE intelligence lookup failed","info","CVE intelligence",str(e),"Retry later or check network access.",url))
@@ -296,9 +298,177 @@ def markdown_report(r:dict)->str:
         if f.get("kev"): extra.append("CISA KEV")
         if f.get("epss") is not None: extra.append(f"EPSS {f['epss']:.1%}")
         lines += [f"### [{f['severity'].upper()}] {f['title']} {' '.join(extra)}",f"Evidence: {f['evidence']}",f"Fix: {f['recommendation']}",f"URL: {f['url']}",""]
+    if r.get("subdomain_map"):
+        lines += ["## Subdomain map","```",render_subdomain_map(r["subdomain_map"]),"```",""]
+    if r.get("live_cve_feed"):
+        lines += [feed_markdown(r["live_cve_feed"])]
     lines += ["## Attack surface",f"Endpoints: {len(r['endpoints'])}",f"Parameters: {', '.join(r['parameters']) or 'none'}",f"Forms: {len(r['forms'])}",f"Subdomains: {len(r['subdomains'])}",f"Open ports: {', '.join(str(x['port']) for x in r['open_ports']) or 'not scanned'}"]
     return "\n".join(lines)+"\n"
 
 def html_report(r:dict)->str:
     rows="".join(f"<tr><td>{html.escape(f['severity'])}</td><td>{html.escape(f['title'])}</td><td>{html.escape(f['evidence'])}</td><td>{html.escape(f['recommendation'])}</td></tr>" for f in r["findings"])
-    return f"<!doctype html><html><head><meta charset='utf-8'><title>HexHunt report</title><style>body{{font-family:system-ui;margin:40px}}table{{border-collapse:collapse}}td,th{{border:1px solid #ccc;padding:8px}}</style></head><body><h1>HexHunt report</h1><p>{html.escape(r['target'])} Score {r['score']}/100</p><table><tr><th>Severity</th><th>Finding</th><th>Evidence</th><th>Fix</th></tr>{rows}</table></body></html>"
+    return f"<!doctype html><html><head><meta charset='utf-8'><title>HexHunt report</title><style>body{{font-family:system-ui;margin:40px}}table{{border-collapse:collapse}}td,th{{border:1px solid #ccc;padding:8px}}</style></head><body><h1>HexHunt report</h1><p>{html.escape(r['target'])} Score {r['score']}/100</p><h2>Subdomain map</h2><pre>{html.escape(render_subdomain_map(r.get('subdomain_map') or {}))}</pre><table><tr><th>Severity</th><th>Finding</th><th>Evidence</th><th>Fix</th></tr>{rows}</table></body></html>"
+
+# ---------- Live CVE feed ----------
+def _nvd_entry(item):
+    c=item.get("cve",{}); cid=c.get("id","")
+    if not cid: return None
+    cvss=None; sev="unknown"
+    for key in ("cvssMetricV40","cvssMetricV31","cvssMetricV30","cvssMetricV2"):
+        arr=(c.get("metrics") or {}).get(key) or []
+        if arr:
+            d=arr[0].get("cvssData",{}); cvss=d.get("baseScore")
+            sev=str(d.get("baseSeverity") or arr[0].get("baseSeverity") or "unknown").lower(); break
+    desc=next((d.get("value","") for d in c.get("descriptions",[]) if d.get("lang")=="en"),"")
+    return {"cve":cid,"published":c.get("published",""),"last_modified":c.get("lastModified",""),
+            "cvss":cvss,"severity":sev,"kev":False,"epss":None,"description":desc[:400],
+            "url":f"https://nvd.nist.gov/vuln/detail/{cid}"}
+
+def live_cve_feed(days:int=2,limit:int=20,keyword:str="",timeout:float=20):
+    """Latest CVEs from NVD, enriched with CISA KEV and FIRST EPSS. Read only."""
+    days=max(1,min(days,30)); limit=max(1,min(limit,100))
+    now=datetime.now(timezone.utc); start=now-timedelta(days=days)
+    fmt="%Y-%m-%dT%H:%M:%S.000"
+    params={"pubStartDate":start.strftime(fmt),"pubEndDate":now.strftime(fmt),"resultsPerPage":100}
+    if keyword: params["keywordSearch"]=keyword
+    entries=[]; source="NVD"
+    r=fetch("https://services.nvd.nist.gov/rest/json/cves/2.0?"+urlencode(params),timeout=timeout)
+    if r.status==200:
+        try:
+            for item in json.loads(r.body).get("vulnerabilities",[]):
+                e=_nvd_entry(item)
+                if e: entries.append(e)
+        except Exception: entries=[]
+    # KEV enrichment, also the fallback source if NVD is unavailable
+    kev={}
+    kr=fetch("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",timeout=timeout,max_bytes=8_000_000)
+    if kr.status==200:
+        try:
+            for v in json.loads(kr.body).get("vulnerabilities",[]): kev[v.get("cveID","")]=v
+        except Exception: pass
+    if not entries and kev:
+        source="CISA KEV (NVD unavailable)"
+        recent=sorted(kev.values(),key=lambda v:v.get("dateAdded",""),reverse=True)
+        for v in recent:
+            if keyword and keyword.lower() not in (v.get("vendorProject","")+" "+v.get("product","")).lower(): continue
+            entries.append({"cve":v.get("cveID",""),"published":v.get("dateAdded",""),"last_modified":"",
+                "cvss":None,"severity":"known exploited","kev":True,"epss":None,
+                "description":(v.get("shortDescription") or v.get("vulnerabilityName",""))[:400],
+                "url":f"https://nvd.nist.gov/vuln/detail/{v.get('cveID','')}"})
+            if len(entries)>=limit: break
+    for e in entries: e["kev"]=e["kev"] or e["cve"] in kev
+    entries.sort(key=lambda e:(e["kev"],e["cvss"] or 0,e["published"]),reverse=True)
+    entries=entries[:limit]
+    if entries:
+        er=fetch("https://api.first.org/data/v1/epss?"+urlencode({"cve":",".join(e["cve"] for e in entries)}),timeout=timeout)
+        if er.status==200:
+            try:
+                scores={x["cve"]:float(x["epss"]) for x in json.loads(er.body).get("data",[])}
+                for e in entries: e["epss"]=scores.get(e["cve"])
+            except Exception: pass
+    return {"generated_at":now.isoformat(),"days":days,"keyword":keyword,"source":source,
+            "count":len(entries),"entries":entries}
+
+def feed_markdown(feed:dict)->str:
+    lines=[f"## Live CVE feed (last {feed.get('days',2)} days, source {feed.get('source','NVD')})",""]
+    if feed.get("keyword"): lines.append(f"Keyword: {feed['keyword']}")
+    for e in feed.get("entries",[]):
+        tags=[e["cve"]]
+        if e.get("cvss") is not None: tags.append(f"CVSS {e['cvss']}")
+        if e.get("kev"): tags.append("CISA KEV")
+        if e.get("epss") is not None: tags.append(f"EPSS {e['epss']:.1%}")
+        lines += [f"- **{' '.join(tags)}** ({e.get('published','')[:10]}) {e.get('description','')[:220]}",f"  {e.get('url','')}"]
+    if not feed.get("entries"): lines.append("- No entries returned. Check network access and retry.")
+    return "\n".join(lines)+"\n"
+
+# ---------- Subdomain map ----------
+def build_subdomain_map(host:str,subdomains:list,resolve:bool=True,limit:int=100):
+    """Tree of discovered subdomains with parent, depth and resolved addresses."""
+    names=sorted({host}|{n.lower().strip().removeprefix("*.") for n in subdomains if n})[:limit+1]
+    def resolve_one(name):
+        if not resolve: return name,[]
+        try: return name,sorted({x[4][0] for x in socket.getaddrinfo(name,None,proto=socket.IPPROTO_TCP)})
+        except Exception: return name,[]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+        resolved=dict(ex.map(resolve_one,names))
+    nodes=[]
+    for name in names:
+        labels=name.split("."); host_labels=host.split(".")
+        depth=max(0,len(labels)-len(host_labels))
+        parent=".".join(labels[1:]) if depth else ""
+        if parent and parent not in names: parent=host
+        nodes.append({"name":name,"depth":depth,"parent":parent,
+                      "addresses":resolved.get(name,[]),"alive":bool(resolved.get(name))})
+    return {"root":host,"count":len(nodes)-1,"alive":sum(1 for n in nodes if n["alive"] and n["depth"]),
+            "nodes":nodes}
+
+def render_subdomain_map(smap:dict)->str:
+    if not smap or not smap.get("nodes"): return "No subdomains mapped. Run with --subdomain-map or --deep."
+    nodes={n["name"]:n for n in smap["nodes"]}
+    children={}
+    for n in smap["nodes"]:
+        if n["depth"]: children.setdefault(n["parent"],[]).append(n["name"])
+    lines=[]
+    def walk(name,prefix,is_last,is_root=False):
+        n=nodes[name]
+        mark="" if is_root else ("└─ " if is_last else "├─ ")
+        addr=", ".join(n["addresses"][:3]) if n["addresses"] else "no DNS answer"
+        lines.append(f"{prefix}{mark}{name}  [{addr}]")
+        kids=sorted(children.get(name,[]))
+        for i,k in enumerate(kids):
+            walk(k,prefix+("" if is_root else ("   " if is_last else "│  ")),i==len(kids)-1)
+    walk(smap["root"],"",True,True)
+    lines.append(f"Total subdomains: {smap['count']}  Resolving: {smap['alive']}")
+    return "\n".join(lines)
+
+# ---------- Screenshot report ----------
+def _screenshot_lines(r:dict):
+    sev={}
+    for f in r.get("findings",[]): sev[f["severity"]]=sev.get(f["severity"],0)+1
+    lines=[f"Target: {r.get('target','')}",f"Score: {r.get('score','?')}/100",
+           "Tech: "+", ".join((t["name"]+" "+t.get("version","")).strip() for t in r.get("technologies",[])) or "Tech: none",
+           "Findings: "+", ".join(f"{k} {v}" for k,v in sorted(sev.items())) or "Findings: none",
+           f"Surface: {len(r.get('endpoints',[]))} endpoints, {len(r.get('parameters',[]))} params, {len(r.get('forms',[]))} forms, {len(r.get('subdomains',[]))} subdomains","",
+           "Top findings:"]
+    for f in r.get("findings",[])[:8]:
+        tag=f" {f['cve']}" if f.get("cve") else ""
+        lines.append(f"[{f['severity'].upper()}] {f['title']}{tag}")
+    feed=(r.get("live_cve_feed") or {}).get("entries",[])
+    if feed:
+        lines += ["","Live CVE feed:"]
+        for e in feed[:5]:
+            lines.append(f"{e['cve']} CVSS {e.get('cvss','?')}{' KEV' if e.get('kev') else ''}")
+    return lines
+
+def screenshot_report(r:dict,path:str)->str:
+    """Shareable screenshot card. PNG via Pillow when available, SVG fallback otherwise."""
+    lines=_screenshot_lines(r)
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        out=path if path.lower().endswith(".svg") else path.rsplit(".",1)[0]+".svg"
+        text="".join(f"<text x='60' y='{150+i*34}' fill='#e6edf3' font-family='monospace' font-size='22'>{html.escape(l[:95])}</text>" for i,l in enumerate(lines))
+        svg=(f"<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='800'>"
+             f"<rect width='1200' height='800' fill='#0d1117'/>"
+             f"<text x='60' y='80' fill='#3fb950' font-family='monospace' font-size='44' font-weight='bold'>HexHunt report</text>{text}</svg>")
+        with open(out,"w",encoding="utf-8") as fh: fh.write(svg)
+        return out
+    img=Image.new("RGB",(1200,800),(13,17,23)); d=ImageDraw.Draw(img)
+    def font(size,bold=False):
+        for cand in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",):
+            try: return ImageFont.truetype(cand,size)
+            except Exception: pass
+        return ImageFont.load_default()
+    d.rectangle([0,0,1200,110],fill=(22,27,34))
+    d.text((60,32),"HexHunt report",fill=(63,185,80),font=font(44,True))
+    score=r.get("score",0)
+    d.rectangle([60,140,1140,168],outline=(48,54,61),width=2)
+    d.rectangle([62,142,62+int(1076*max(0,min(score,100))/100),166],fill=(63,185,80) if score>=70 else (210,153,34) if score>=40 else (248,81,73))
+    y=200
+    for line in lines:
+        d.text((60,y),line[:95],fill=(230,237,243),font=font(24,bold=line.startswith("Top") or line.startswith("Live")))
+        y+=36
+        if y>750: break
+    out=path if path.lower().endswith(".png") else path+".png"
+    img.save(out)
+    return out

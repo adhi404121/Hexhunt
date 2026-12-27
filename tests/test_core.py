@@ -29,3 +29,43 @@ def test_screenshot_report(tmp_path):
     out=screenshot_report(r,str(tmp_path/"report.png"))
     data=open(out,"rb").read()
     assert len(data)>500 and (data[:8]==b"\x89PNG\r\n\x1a\n" or b"<svg" in data[:200])
+
+from hexhunt.core import (csp_unsafe_script, parse_cookie, cpe_matches, Tech,
+                          sensitive_signature, dedupe_findings, risk_score, Finding)
+def test_csp_style_unsafe_is_not_script_finding():
+    assert csp_unsafe_script("default-src 'self'; style-src 'unsafe-inline'") == []
+    assert csp_unsafe_script("script-src 'self' 'unsafe-inline'") == ["'unsafe-inline'"]
+    assert csp_unsafe_script("default-src 'unsafe-eval'") == ["'unsafe-eval'"]
+def test_cookie_flag_word_in_value_does_not_count():
+    name, val, attrs = parse_cookie("session=secure-httponly-samesite; Path=/")
+    assert name == "session" and attrs == {"path"}
+    name, val, attrs = parse_cookie("session=abc; Secure; HttpOnly; SameSite=Lax")
+    assert attrs == {"secure", "httponly", "samesite"}
+def test_fingerprint_ignores_article_mentions():
+    p = PageParser()
+    tech = fingerprint(Response("https://x", 200, {}, "<p>WordPress and Laravel and React tutorial</p>", 0), p)
+    assert tech == []
+def test_fingerprint_cloudflare_needs_header():
+    p = PageParser()
+    assert fingerprint(Response("https://x", 200, {}, "cloudflare is great", 0), p) == []
+    tech = fingerprint(Response("https://x", 200, {"cf-ray": "abc"}, "", 0), p)
+    assert [t.name for t in tech] == ["Cloudflare"]
+def test_cpe_match_requires_version_in_range():
+    cve = {"configurations": [{"nodes": [{"cpeMatch": [{
+        "vulnerable": True,
+        "criteria": "cpe:2.3:a:wordpress:wordpress:*:*:*:*:*:*:*:*",
+        "versionStartIncluding": "6.0", "versionEndExcluding": "6.5.2"}]}]}]}
+    assert cpe_matches(Tech("WordPress", "6.5"), cve)
+    assert not cpe_matches(Tech("WordPress", "6.6"), cve)
+    assert not cpe_matches(Tech("WordPress", ""), cve)
+    assert not cpe_matches(Tech("Drupal", "6.5"), cve)
+def test_sensitive_signature():
+    assert sensitive_signature("/.git/HEAD", "ref: refs/heads/main")
+    assert sensitive_signature("/.env", "DB_HOST=localhost\nAPP_KEY=x")
+    assert sensitive_signature("/.env", "<html>single page app</html>") == ""
+    assert sensitive_signature("/phpinfo.php", "<html>not found</html>") == ""
+def test_score_weights_confidence_and_dedupes():
+    low = Finding("A", "a", "high", "c", "e", "r", "u", confidence="low")
+    high = Finding("B", "b", "high", "c", "e", "r", "u", confidence="high")
+    assert risk_score([low]) > risk_score([high])
+    assert len(dedupe_findings([high, high])) == 1

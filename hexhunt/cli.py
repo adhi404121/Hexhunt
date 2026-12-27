@@ -60,7 +60,9 @@ def main(argv=None):
         if f.get('kev'): tags.append("KEV")
         if f.get('epss') is not None: tags.append(f"EPSS {f['epss']:.1%}")
         print(f"[{f['severity'].upper():8}] {f['title']} {' '.join(tags)}")
+        print(f"           confidence {f.get('confidence','medium')}, {'verified' if f.get('verified') else 'not verified'}")
         print(f"           {f['evidence']}")
+        if f.get('verification'): print(f"           Verified by: {f['verification']}")
         print(f"           Fix: {f['recommendation']}")
     if a.subdomain_map or a.deep:
         print("\nSubdomain map"); print(render_subdomain_map(r.get("subdomain_map") or {}))

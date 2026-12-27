@@ -10,16 +10,19 @@ from urllib.request import Request, urlopen
 
 UA="HexHunt/1.0 (+authorized-security-testing)"
 SEV_SCORE={"critical":25,"high":15,"medium":8,"low":3,"info":0}
+CONF_WEIGHT={"high":1.0,"medium":0.6,"low":0.3}
 @dataclass
 class Finding:
     id:str; title:str; severity:str; category:str; evidence:str; recommendation:str
     url:str=""; cvss:float|None=None; cve:str=""; kev:bool=False; epss:float|None=None; confidence:str="medium"
+    verified:bool=False; verification:str=""
 @dataclass
 class Tech:
     name:str; version:str=""; evidence:str=""; confidence:str="medium"
 @dataclass
 class Response:
     url:str; status:int; headers:dict; body:str; elapsed:float; error:str=""
+    set_cookies:list=field(default_factory=list)
 
 def normalize_url(raw:str)->str:
     raw=raw.strip()
@@ -35,13 +38,107 @@ def fetch(url:str,timeout:float=10,method:str="GET",headers:dict|None=None,max_b
     try:
         with urlopen(req,timeout=timeout) as r:
             body=r.read(max_bytes).decode("utf-8","replace") if method!="HEAD" else ""
-            return Response(r.geturl(),r.status,{k.lower():v for k,v in r.headers.items()},body,time.time()-start)
+            return Response(r.geturl(),r.status,{k.lower():v for k,v in r.headers.items()},body,time.time()-start,"",r.headers.get_all("Set-Cookie") or [])
     except HTTPError as e:
         try: body=e.read(200_000).decode("utf-8","replace")
         except Exception: body=""
-        return Response(e.geturl() or url,e.code,{k.lower():v for k,v in e.headers.items()},body,time.time()-start)
+        return Response(e.geturl() or url,e.code,{k.lower():v for k,v in e.headers.items()},body,time.time()-start,"",e.headers.get_all("Set-Cookie") or [])
     except Exception as e:
         return Response(url,0,{}, "",time.time()-start,f"{type(e).__name__}: {e}")
+
+def parse_csp(value:str)->dict:
+    out={}
+    for part in value.split(";"):
+        bits=part.strip().split()
+        if bits: out[bits[0].lower()]=[b.lower() for b in bits[1:]]
+    return out
+
+def csp_unsafe_script(value:str)->list:
+    """Only script execution directives count. unsafe-inline in style-src is not script XSS evidence."""
+    d=parse_csp(value); src=d.get("script-src",d.get("default-src",[]))
+    return [x for x in ("'unsafe-inline'","'unsafe-eval'") if x in src]
+
+def parse_cookie(raw:str)->tuple:
+    parts=[p.strip() for p in raw.split(";") if p.strip()]
+    if not parts: return "","",set()
+    name,_,val=parts[0].partition("=")
+    attrs={p.split("=",1)[0].strip().lower() for p in parts[1:]}
+    return name.strip(),val,attrs
+
+def _vtuple(v:str):
+    nums=re.findall(r"\d+",v or "")
+    return tuple(int(x) for x in nums[:4]) if nums else None
+
+def _vcmp(a,b):
+    a,b=_vtuple(a),_vtuple(b)
+    if a is None or b is None: return None
+    n=max(len(a),len(b)); a+=(0,)*(n-len(a)); b+=(0,)*(n-len(b))
+    return (a>b)-(a<b)
+
+def _norm_product(s:str)->str:
+    return re.sub(r"[^a-z0-9]","",(s or "").lower().replace("next.js","nextjs").replace("vue.js","vuejs"))
+
+def cpe_matches(tech,cve:dict)->bool:
+    """True only when an NVD CPE configuration names this product and the detected
+    version falls inside its vulnerable range. Keyword hits alone never match."""
+    if not tech.version: return False
+    want=_norm_product(tech.name)
+    def walk(node):
+        for m in node.get("cpeMatch",[]) or []:
+            if not m.get("vulnerable",True): continue
+            bits=str(m.get("criteria","")).split(":")
+            if len(bits)<6: continue
+            product=_norm_product(bits[4]); cpe_ver=bits[5]
+            if product!=want: continue
+            if cpe_ver not in ("*","-",""):
+                if _vcmp(tech.version,cpe_ver)==0: return True
+                continue
+            ok=True; ranged=False
+            for key,op in (("versionStartIncluding",">="),("versionStartExcluding",">"),
+                           ("versionEndIncluding","<="),("versionEndExcluding","<")):
+                bound=m.get(key)
+                if bound:
+                    ranged=True; c=_vcmp(tech.version,bound)
+                    if c is None: ok=False; break
+                    if op==">=" and c<0: ok=False
+                    if op==">" and c<=0: ok=False
+                    if op=="<=" and c>0: ok=False
+                    if op=="<" and c>=0: ok=False
+            if ok and ranged: return True
+            if ok and not ranged: return True
+        return any(walk(c) for c in node.get("children",[]) or [])
+    for cfg in cve.get("configurations",[]) or []:
+        for node in cfg.get("nodes",[]) or []:
+            if walk(node): return True
+    return False
+
+SENSITIVE_SIGNATURES={
+ "/.git/HEAD":(r"^ref:\s+refs/","git HEAD ref"),
+ "/.env":(r"(?m)^[A-Z][A-Z0-9_]{2,}\s*=","environment assignments"),
+ "/.svn/entries":(r"(?m)^\d+\s*$|svn","svn entries"),
+ "/phpinfo.php":(r"phpinfo\(\)|PHP Version","phpinfo output"),
+ "/server-status":(r"Apache Server Status|Server uptime","server status page"),
+ "/.DS_Store":(r"Bud1","DS_Store header"),
+ "/backup.zip":(r"^PK\x03\x04","zip archive header"),
+ "/db.sql":(r"(?i)CREATE TABLE|INSERT INTO","SQL dump statements"),
+ "/wp-config.php.bak":(r"DB_NAME|DB_PASSWORD|table_prefix","WordPress config"),
+ "/config.php.bak":(r"<\?php|\$config|define\s*\(","PHP config source"),
+}
+def sensitive_signature(path:str,body:str)->str:
+    pat,label=SENSITIVE_SIGNATURES.get(path,("",""))
+    return label if pat and re.search(pat,body[:60000]) else ""
+
+def dedupe_findings(findings):
+    seen={}; out=[]
+    for f in findings:
+        key=(f.id,f.url,f.title)
+        if key in seen: continue
+        seen[key]=f; out.append(f)
+    return out
+
+def risk_score(findings)->int:
+    total=sum(SEV_SCORE.get(f.severity,0)*CONF_WEIGHT.get(f.confidence,0.6) for f in findings)
+    return max(0,round(100-total))
 
 class PageParser(HTMLParser):
     def __init__(self):
@@ -121,21 +218,53 @@ def crtsh_subdomains(host:str,timeout:float=12):
     return sorted(names)[:200]
 
 def fingerprint(resp:Response,parser:PageParser):
-    techs=[]; hay=resp.body+"\n"+json.dumps(resp.headers)+"\n"+"\n".join(parser.scripts)
-    server=resp.headers.get("server",""); powered=resp.headers.get("x-powered-by","")
-    for raw in (server,powered):
+    """Strong signals only: headers, generator meta, asset paths, cookies, framework
+    attributes. A product name mentioned in article text is never a detection."""
+    techs=[]; seen=set()
+    def add(name,version,evidence,confidence):
+        k=name.lower()
+        if k in seen:
+            for t in techs:
+                if t.name.lower()==k and version and not t.version: t.version=version
+            return
+        seen.add(k); techs.append(Tech(name,version or "",evidence[:140],confidence))
+    for raw in (resp.headers.get("server",""),resp.headers.get("x-powered-by","")):
         if raw:
             m=re.match(r"([A-Za-z][A-Za-z0-9 ._-]*?)(?:/([0-9][0-9A-Za-z.-]*))?(?:\s|\(|$)",raw)
-            if m: techs.append(Tech(m.group(1).strip(),m.group(2) or "",raw,"high"))
+            if m: add(m.group(1).strip(),m.group(2) or "",raw,"high")
     gen=parser.metas.get("generator","")
     if gen:
-        m=re.match(r"(.+?)(?:\s+([0-9][0-9.]*))?$",gen); techs.append(Tech(m.group(1),m.group(2) or "",gen,"high"))
-    for name,pat in TECH_RULES:
-        m=re.search(pat,hay,re.I)
+        m=re.match(r"(.+?)(?:\s+([0-9][0-9.]*))?$",gen.strip())
+        if m: add(m.group(1).strip(),m.group(2) or "",f"generator meta: {gen}","high")
+    body=resp.body; assets="\n".join(parser.scripts)
+    cookies=";".join(resp.set_cookies or [resp.headers.get("set-cookie","")])
+    rules=[
+     ("WordPress",r"(?:wp-content|wp-includes)/",r"ver=([0-9]+\.[0-9.]+)"),
+     ("Drupal",r"/sites/default/files/|drupalSettings|data-drupal-",None),
+     ("Joomla",r"/media/jui/|/components/com_[a-z_]+/",None),
+     ("Next.js",r"/_next/static/|__NEXT_DATA__",None),
+     ("React",r"data-reactroot|react(?:\.production)?(?:\.min)?\.js",None),
+     ("Vue.js",r"data-v-[0-9a-f]{6,}|vue(?:\.runtime)?(?:\.min)?\.js",None),
+     ("Angular",r"ng-version=[\"']([0-9.]+)|angular(?:\.min)?\.js",None),
+     ("Shopify",r"cdn\.shopify\.com|Shopify\.theme",None),
+    ]
+    for name,pat,verpat in rules:
+        m=re.search(pat,body+"\n"+assets,re.I)
         if m:
             ver=""
-            if m.groups(): ver=next((g for g in m.groups() if g), "") or ""
-            if not any(t.name.lower()==name.lower() for t in techs): techs.append(Tech(name,ver,m.group(0)[:120],"medium"))
+            if m.groups(): ver=next((g for g in m.groups() if g),"") or ""
+            if not ver and verpat:
+                vm=re.search(verpat,assets)
+                if vm: ver=vm.group(1)
+            add(name,ver,f"asset or framework marker: {m.group(0)[:80]}","high" if ver else "medium")
+    for name,pat in [("jQuery",r"jquery[-/]([0-9]+\.[0-9]+\.[0-9]+)"),
+                     ("Bootstrap",r"bootstrap[-/]([0-9]+\.[0-9]+\.[0-9]+)")]:
+        m=re.search(pat,assets,re.I)
+        if m: add(name,m.group(1),f"versioned asset: {m.group(0)[:80]}","high")
+    if re.search(r"(?:^|;)\s*laravel_session=",cookies): add("Laravel","","laravel_session cookie","high")
+    if re.search(r"(?:^|;)\s*csrftoken=",cookies) or "csrfmiddlewaretoken" in body: add("Django","","csrftoken cookie or csrfmiddlewaretoken field","high")
+    if resp.headers.get("cf-ray") or resp.headers.get("server","").lower()=="cloudflare":
+        add("Cloudflare","","cf-ray or server header","high")
     return techs
 
 def cve_intel(techs:list[Tech],timeout:float=15,limit:int=8):
@@ -148,8 +277,10 @@ def cve_intel(techs:list[Tech],timeout:float=15,limit:int=8):
         except Exception: pass
     seen=set()
     for tech in techs[:6]:
+        # No exact version means no CVE claim. Keyword search alone is a false
+        # positive factory, so unversioned tech is skipped entirely.
+        if not tech.version: continue
         query=(tech.name+" "+tech.version).strip()
-        if len(query)<3: continue
         url="https://services.nvd.nist.gov/rest/json/cves/2.0?"+urlencode({"keywordSearch":query,"resultsPerPage":20})
         rr=fetch(url,timeout=timeout)
         if rr.status!=200: continue
@@ -158,6 +289,7 @@ def cve_intel(techs:list[Tech],timeout:float=15,limit:int=8):
         for item in vulns:
             c=item.get("cve",{}); cid=c.get("id","")
             if not cid or cid in seen: continue
+            if not cpe_matches(tech,c): continue
             metrics=c.get("metrics",{}); cvss=None; sev="medium"
             for key in ("cvssMetricV40","cvssMetricV31","cvssMetricV30","cvssMetricV2"):
                 arr=metrics.get(key) or []
@@ -168,7 +300,7 @@ def cve_intel(techs:list[Tech],timeout:float=15,limit:int=8):
             for d in c.get("descriptions",[]):
                 if d.get("lang")=="en": desc=d.get("value",""); break
             seen.add(cid)
-            findings.append(Finding("CVE-MATCH",f"Possible {cid} affecting {query}",sev if sev in SEV_SCORE else "medium","CVE intelligence",desc[:350],"Confirm the exact installed version and vendor advisory before reporting. Patch or upgrade if affected.",f"https://nvd.nist.gov/vuln/detail/{cid}",cvss,cid,cid in kev,None,"low"))
+            findings.append(Finding("CVE-MATCH",f"{cid} matches detected {query}",sev if sev in SEV_SCORE else "medium","CVE intelligence",desc[:350],"Confirm the vendor advisory and backported patches before reporting. Patch or upgrade if affected.",f"https://nvd.nist.gov/vuln/detail/{cid}",cvss,cid,cid in kev,None,"high",True,f"NVD CPE configuration names {tech.name} and detected version {tech.version} is inside the vulnerable range. Detection evidence: {tech.evidence}"))
             if len(findings)>=limit: break
         if len(findings)>=limit: break
     if findings:
@@ -196,23 +328,77 @@ def hunt(raw_url:str,deep:bool=False,timeout:float=10,threads:int=12,cve:bool=Tr
     try: parser.feed(resp.body)
     except Exception: pass
     techs=fingerprint(resp,parser); result["technologies"]=[asdict(x) for x in techs]
-    # headers
-    for h,(sev,title,rec) in HEADER_CHECKS.items():
-        if h not in resp.headers: findings.append(Finding("HDR-"+h.upper(),title,sev,"Security headers",f"{h} header not present",rec,resp.url))
-    if p.scheme=="http": findings.append(Finding("HTTP-PLAINTEXT","Site served over HTTP","medium","Transport",url,"Redirect all traffic to HTTPS and enable HSTS.",url))
+    final=urlparse(resp.url)
+    # Header findings only on a real page response. A WAF or error page missing
+    # headers says nothing about the application, so 4xx/5xx are skipped.
+    # Missing headers are confirmed with a second request before reporting.
+    if 200 <= resp.status < 400:
+        csp=resp.headers.get("content-security-policy","")
+        missing=[h for h in HEADER_CHECKS if h not in resp.headers]
+        if "x-frame-options" in missing and "frame-ancestors" in parse_csp(csp): missing.remove("x-frame-options")
+        if final.scheme!="https" and "strict-transport-security" in missing: missing.remove("strict-transport-security")
+        if "content-security-policy" in missing and resp.headers.get("content-security-policy-report-only"):
+            missing.remove("content-security-policy")
+        if missing:
+            confirm=fetch(resp.url,timeout=timeout,method="HEAD")
+            if confirm.status==0 or confirm.status in (405,501): confirm=fetch(resp.url,timeout=timeout)
+            for h in missing:
+                if h in confirm.headers: continue
+                sev,title,rec=HEADER_CHECKS[h]
+                findings.append(Finding("HDR-"+h.upper(),title,sev,"Security headers",
+                    f"{h} absent on HTTP {resp.status} response from {resp.url}",rec,resp.url,
+                    confidence="high",verified=True,
+                    verification="Absent on the page response and on a confirmation request."))
+    if final.scheme=="http":
+        findings.append(Finding("HTTP-PLAINTEXT","Site served over HTTP","medium","Transport",
+            f"Final URL after redirects is {resp.url}","Redirect all traffic to HTTPS and enable HSTS.",resp.url,
+            confidence="high",verified=True,verification="Redirect chain ended on plain HTTP."))
     csp=resp.headers.get("content-security-policy","")
-    if csp and ("unsafe-inline" in csp or "unsafe-eval" in csp): findings.append(Finding("CSP-WEAK","CSP allows unsafe script execution","medium","Security headers",csp[:300],"Remove unsafe-inline and unsafe-eval where possible.",resp.url))
-    if resp.headers.get("access-control-allow-origin")=="*" and resp.headers.get("access-control-allow-credentials","").lower()=="true":
-        findings.append(Finding("CORS-CREDENTIALS","Wildcard CORS with credentials","high","CORS","ACAO * with credentials true","Reflect only trusted origins when credentials are allowed.",resp.url))
-    # cookies from raw repeated headers are collapsed by urllib; still useful
-    cookie=resp.headers.get("set-cookie","")
-    if cookie:
-        low=cookie.lower()
-        for flag,sev in [("secure","medium"),("httponly","low"),("samesite","low")]:
-            if flag not in low: findings.append(Finding("COOKIE-"+flag.upper(),f"Cookie missing {flag} flag",sev,"Cookies",cookie[:220],f"Set {flag} on session cookies.",resp.url))
-    # disclosure
+    unsafe=csp_unsafe_script(csp) if csp else []
+    if unsafe:
+        findings.append(Finding("CSP-WEAK","CSP allows unsafe script execution","medium","Security headers",
+            f"Script directive allows {' '.join(unsafe)}: {csp[:260]}",
+            "Remove unsafe-inline and unsafe-eval from script-src where possible.",resp.url,
+            confidence="high",verified=True,verification="Parsed CSP directives; only script-src/default-src counted."))
+    # CORS is verified with a real foreign Origin, not guessed from static headers.
+    cors=fetch(resp.url,timeout=timeout,headers={"Origin":"https://hexhunt.invalid"})
+    acao=cors.headers.get("access-control-allow-origin","")
+    acac=cors.headers.get("access-control-allow-credentials","").lower()=="true"
+    if acac and acao=="https://hexhunt.invalid":
+        findings.append(Finding("CORS-CREDENTIALS","CORS reflects arbitrary origin with credentials","high","CORS",
+            "Origin https://hexhunt.invalid was reflected with Access-Control-Allow-Credentials: true",
+            "Reflect only trusted origins when credentials are allowed.",resp.url,
+            confidence="high",verified=True,verification="Sent a foreign Origin header and the response reflected it with credentials allowed."))
+    elif acac and acao=="*":
+        findings.append(Finding("CORS-CREDENTIALS","Wildcard CORS with credentials header","low","CORS",
+            "Access-Control-Allow-Origin * together with credentials true. Browsers reject this combination for credentialed reads.",
+            "Reflect only trusted origins when credentials are allowed.",resp.url,
+            confidence="high",verified=True,verification="Observed on a response to a foreign Origin request."))
+    # Cookies parsed per Set-Cookie header, attributes only. A flag word inside a
+    # cookie value no longer counts, and non session cookies are not flagged for HttpOnly.
+    for raw_cookie in (resp.set_cookies or []):
+        name,_val,attrs=parse_cookie(raw_cookie)
+        if not name: continue
+        session_like=bool(re.search(r"sess|auth|token|login|sid",name,re.I))
+        if final.scheme=="https" and "secure" not in attrs:
+            findings.append(Finding("COOKIE-SECURE",f"Cookie {name} missing Secure flag","medium" if session_like else "low","Cookies",
+                f"Set-Cookie {name} attributes: {', '.join(sorted(attrs)) or 'none'}","Set Secure on cookies sent over HTTPS.",resp.url,
+                confidence="high",verified=True,verification="Parsed the Set-Cookie attributes for this cookie."))
+        if session_like and "httponly" not in attrs:
+            findings.append(Finding("COOKIE-HTTPONLY",f"Session cookie {name} missing HttpOnly flag","low","Cookies",
+                f"Set-Cookie {name} attributes: {', '.join(sorted(attrs)) or 'none'}","Set HttpOnly on session cookies.",resp.url,
+                confidence="high",verified=True,verification="Parsed the Set-Cookie attributes for this cookie."))
+        if session_like and "samesite" not in attrs:
+            findings.append(Finding("COOKIE-SAMESITE",f"Session cookie {name} missing SameSite flag","low","Cookies",
+                f"Set-Cookie {name} attributes: {', '.join(sorted(attrs)) or 'none'}","Set SameSite=Lax or Strict on session cookies.",resp.url,
+                confidence="high",verified=True,verification="Parsed the Set-Cookie attributes for this cookie."))
+    # Disclosure only when an actual version number is exposed. "server: cloudflare" is not a version.
     for h in ("server","x-powered-by","x-aspnet-version"):
-        if resp.headers.get(h): findings.append(Finding("DISCLOSURE-"+h.upper(),"Technology version disclosure","info","Fingerprint",f"{h}: {resp.headers[h]}","Remove version details where practical.",resp.url))
+        val=resp.headers.get(h,"")
+        if val and re.search(r"\d+\.\d+",val):
+            findings.append(Finding("DISCLOSURE-"+h.upper(),"Technology version disclosure","info","Fingerprint",
+                f"{h}: {val}","Remove version details where practical.",resp.url,
+                confidence="high",verified=True,verification="Header value contains a version number."))
     # endpoints and params
     endpoints=set(); params=set()
     for link in parser.links+parser.scripts:
@@ -223,49 +409,115 @@ def hunt(raw_url:str,deep:bool=False,timeout:float=10,threads:int=12,cve:bool=Tr
     for k,v in parse_qsl(p.query): params.add(k)
     result["endpoints"]=sorted(endpoints)[:300]; result["parameters"]=sorted(params)
     result["forms"]=[{"action":urljoin(resp.url,f["action"] or resp.url),"method":f["method"],"inputs":f["inputs"]} for f in parser.forms]
+    samesite_session=any("samesite" in parse_cookie(c)[2] for c in (resp.set_cookies or []))
+    csrf_meta=any("csrf" in k for k in parser.metas)
     for f in result["forms"]:
         names=[i["name"].lower() for i in f["inputs"]]
-        if f["method"]=="post" and not any("csrf" in n or "token" in n for n in names):
-            findings.append(Finding("FORM-CSRF-HINT","POST form without obvious CSRF token","low","Forms",f["action"],"Confirm server side CSRF protection or SameSite session policy.",f["action"],confidence="low"))
+        tokenish=any(re.search(r"csrf|xsrf|authenticity|_token|nonce|verificationtoken",n) for n in names)
+        if f["method"]=="post" and not tokenish and not csrf_meta and not samesite_session:
+            # A hint only. Tokens can be added by JavaScript or checked with custom
+            # headers, so this is info level and never scored as a vulnerability.
+            findings.append(Finding("FORM-CSRF-HINT","POST form without obvious CSRF token","info","Forms",
+                f"{f['action']} fields: {', '.join(names) or 'none'}",
+                "Confirm server side CSRF protection, custom header checks or SameSite session policy.",f["action"],
+                confidence="low",verified=False,
+                verification="No token field, csrf meta tag or SameSite session cookie was visible in static HTML. JavaScript added tokens would not be seen."))
         if any(i["type"]=="password" for i in f["inputs"]) and urlparse(f["action"]).scheme!="https":
-            findings.append(Finding("FORM-PASSWORD-HTTP","Password form submits over HTTP","high","Forms",f["action"],"Submit credentials only over HTTPS.",f["action"]))
+            findings.append(Finding("FORM-PASSWORD-HTTP","Password form submits over HTTP","high","Forms",f["action"],
+                "Submit credentials only over HTTPS.",f["action"],confidence="high",verified=True,
+                verification="Password input found in a form whose action URL is plain HTTP."))
     if params:
-        findings.append(Finding("ATTACK-SURFACE-PARAMS","Input parameters discovered","info","Attack surface",", ".join(sorted(params)[:40]),"Manually test these parameters inside authorized scope for access control, injection and reflection issues.",resp.url))
-    # mixed content
-    if p.scheme=="https" and re.search(r"(?:src|href)=[\"']http://",resp.body,re.I):
-        findings.append(Finding("MIXED-CONTENT","Mixed content references found","low","Transport","HTTP resources referenced from HTTPS page","Load all subresources over HTTPS.",resp.url))
-    # safe canary reflection check on existing query params only
-    canary="hexhunt7f3a9"
+        findings.append(Finding("ATTACK-SURFACE-PARAMS","Input parameters discovered","info","Attack surface",", ".join(sorted(params)[:40]),"Manually test these parameters inside authorized scope for access control, injection and reflection issues.",resp.url,confidence="high",verified=True,verification="Parameter names collected from same host links and the target URL."))
+    # Mixed content is subresources only. A plain http link in an anchor is not mixed content.
+    mixed=re.findall(r"<(?:script|img|iframe|link|source|video|audio|embed|object)\b[^>]+(?:src|href|data|poster)=[\"'](http://[^\"']+)",resp.body,re.I)
+    if final.scheme=="https" and mixed:
+        findings.append(Finding("MIXED-CONTENT","Mixed content subresources found","low","Transport",
+            "HTTP subresources on HTTPS page: "+", ".join(mixed[:5]),"Load all subresources over HTTPS.",resp.url,
+            confidence="high",verified=True,verification="Matched subresource tags only, anchor links excluded."))
+    # Reflection needs two different canaries, absent from the original page, in HTML.
     for k,v in parse_qsl(p.query)[:10]:
-        q=dict(parse_qsl(p.query)); q[k]=canary; test=urlunparse((p.scheme,p.netloc,p.path,"",urlencode(q),""))
-        rr=fetch(test,timeout=timeout)
-        if canary in rr.body:
-            findings.append(Finding("REFLECTION-CANARY","Parameter value reflected in response","info","Input handling",f"Parameter {k} reflected a benign canary","Manually verify output encoding in context. This is not proof of XSS.",test,confidence="medium"))
-    # paths, HEAD first, status only for sensitive files, never store sensitive body
+        hits=[]
+        for canary in ("hexhunt7f3a9c1","hexhunt4b8e2d7"):
+            if canary in resp.body: continue
+            q=dict(parse_qsl(p.query)); q[k]=canary
+            test=urlunparse((p.scheme,p.netloc,p.path,"",urlencode(q),""))
+            rr=fetch(test,timeout=timeout)
+            ctype=rr.headers.get("content-type","")
+            if canary in rr.body and ("html" in ctype or not ctype): hits.append(test)
+        if len(hits)==2:
+            findings.append(Finding("REFLECTION-CANARY","Parameter value reflected in HTML response","info","Input handling",
+                f"Parameter {k} reflected two different benign canaries",
+                "Manually verify output encoding in context. Reflection alone is not proof of XSS.",hits[0],
+                confidence="medium",verified=True,
+                verification="Two distinct canaries, neither present in the original page, both reflected in HTML."))
+    # Soft 404 baseline. Single page apps and catch all routes return 200 for every
+    # path, which used to make every sensitive path look exposed.
+    baseline=fetch(urljoin(resp.url,"/hexhunt-not-found-9f27c1d4"),timeout=timeout,max_bytes=60_000)
+    base_hash=hashlib.sha256(baseline.body.encode()).hexdigest() if baseline.body else ""
+    result["http"]["soft404_baseline_status"]=baseline.status
     paths=COMMON_PATHS+(SENSITIVE_PATHS if deep else [])
     def probe(path):
-        u=urljoin(resp.url,path); rr=fetch(u,timeout=timeout,method="HEAD")
+        u=urljoin(resp.url,path)
+        # Sensitive and docs paths need a body signature, fetched small and never stored.
+        if path in SENSITIVE_PATHS or path in ("/api/docs","/swagger","/openapi.json","/.well-known/security.txt","/security.txt"):
+            return path,u,fetch(u,timeout=timeout,method="GET",max_bytes=60_000)
+        rr=fetch(u,timeout=timeout,method="HEAD")
         if rr.status in (405,501): rr=fetch(u,timeout=timeout,method="GET",max_bytes=50_000)
         return path,u,rr
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1,threads)) as ex:
         for path,u,rr in ex.map(probe,paths):
-            if path in SENSITIVE_PATHS and rr.status==200:
-                findings.append(Finding("EXPOSED-PATH","Sensitive path appears accessible","high","Exposure",f"{path} returned HTTP 200. Body was not stored.","Remove the file from web root, rotate any exposed secrets, and verify access logs.",u,confidence="medium"))
-            elif path in ("/.well-known/security.txt","/security.txt") and rr.status==200:
-                findings.append(Finding("SECURITY-TXT","security.txt present","info","Disclosure",u,"Keep disclosure contact current.",u))
-            elif path in ("/api/docs","/swagger","/openapi.json") and rr.status==200:
-                findings.append(Finding("API-DOCS","API documentation appears public","low","Attack surface",f"{path} returned HTTP 200","Confirm public API docs are intentional and contain no internal endpoints.",u,confidence="medium"))
-    # methods
+            same_as_baseline=bool(base_hash) and hashlib.sha256(rr.body.encode()).hexdigest()==base_hash
+            if path in SENSITIVE_PATHS and rr.status==200 and not same_as_baseline:
+                sig=sensitive_signature(path,rr.body)
+                if sig:
+                    findings.append(Finding("EXPOSED-PATH","Sensitive file exposed","high","Exposure",
+                        f"{path} returned HTTP 200 with {sig} content. Body was not stored in the report.",
+                        "Remove the file from web root, rotate any exposed secrets, and verify access logs.",u,
+                        confidence="high",verified=True,
+                        verification=f"Content signature matched ({sig}) and response differs from the soft 404 baseline (HTTP {baseline.status})."))
+                else:
+                    findings.append(Finding("EXPOSED-PATH-POSSIBLE","Sensitive path returns distinct 200 response","info","Exposure",
+                        f"{path} returned HTTP 200 with content unlike the soft 404 baseline, but no known file signature matched.",
+                        "Manually confirm what this path serves before reporting exposure.",u,
+                        confidence="low",verified=False,
+                        verification="Status and baseline difference only, no content signature."))
+            elif path in ("/.well-known/security.txt","/security.txt") and rr.status==200 and re.search(r"(?im)^Contact:\s*\S+",rr.body):
+                findings.append(Finding("SECURITY-TXT","security.txt present","info","Disclosure",u,"Keep disclosure contact current.",u,
+                    confidence="high",verified=True,verification="File contains a Contact field."))
+            elif path in ("/api/docs","/swagger","/openapi.json") and rr.status==200 and not same_as_baseline:
+                if re.search(r'"openapi"\s*:|"swagger"\s*:|swagger-ui|redoc',rr.body,re.I):
+                    findings.append(Finding("API-DOCS","API documentation appears public","low","Attack surface",
+                        f"{path} returned HTTP 200 with OpenAPI or Swagger content",
+                        "Confirm public API docs are intentional and contain no internal endpoints.",u,
+                        confidence="high",verified=True,verification="OpenAPI or Swagger signature matched and response differs from soft 404 baseline."))
+    # Advertised methods are a hint. TRACE is only reported when it actually answers.
     opt=fetch(resp.url,timeout=timeout,method="OPTIONS")
     allow=opt.headers.get("allow","")
     if allow:
         result["http"]["allow_methods"]=allow
-        risky=[m for m in ("PUT","DELETE","TRACE","CONNECT") if m in allow.upper()]
-        if risky: findings.append(Finding("HTTP-METHODS","Risky HTTP methods advertised","low","HTTP",allow,"Disable methods the application does not need, especially TRACE.",resp.url,confidence="medium"))
+        advertised=[m for m in ("PUT","DELETE","CONNECT") if re.search(rf"\b{m}\b",allow.upper())]
+        if advertised:
+            findings.append(Finding("HTTP-METHODS","Write methods advertised in Allow header","info","HTTP",
+                f"Allow: {allow}","Confirm these methods require authentication and are needed.",resp.url,
+                confidence="low",verified=False,verification="Allow header only. Methods were not exercised."))
+        if re.search(r"\bTRACE\b",allow.upper()):
+            tr=fetch(resp.url,timeout=timeout,method="TRACE",max_bytes=20_000)
+            if tr.status==200:
+                findings.append(Finding("HTTP-TRACE","TRACE method enabled","medium","HTTP",
+                    "TRACE request returned HTTP 200","Disable TRACE on the server.",resp.url,
+                    confidence="high",verified=True,verification="A TRACE request was answered with HTTP 200."))
     if ports or deep: result["open_ports"]=scan_ports(host)
     for op in result["open_ports"]:
         if op["port"] in (23,445,3306,3389,5432,6379,27017):
-            findings.append(Finding(f"PORT-{op['port']}","Sensitive service port open", "medium","Network",f"{op['port']}/{op['service']} open","Restrict with firewall or VPN unless public access is intentional.",host))
+            # Confirm with a second connection so a transient accept is not reported.
+            try:
+                with socket.create_connection((host,op["port"]),timeout=2): confirmed=True
+            except Exception: confirmed=False
+            if confirmed:
+                findings.append(Finding(f"PORT-{op['port']}","Sensitive service port open","medium","Network",
+                    f"{op['port']}/{op['service']} accepted two TCP connections",
+                    "Restrict with firewall or VPN unless public access is intentional.",host,
+                    confidence="high",verified=True,verification="Two separate TCP connections succeeded."))
     if subdomains or deep or subdomain_map_flag:
         result["subdomains"]=crtsh_subdomains(host)
         result["subdomain_map"]=build_subdomain_map(host,result["subdomains"])
@@ -279,11 +531,12 @@ def hunt(raw_url:str,deep:bool=False,timeout:float=10,threads:int=12,cve:bool=Tr
             exp=datetime.strptime(na,"%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
             days=(exp-datetime.now(timezone.utc)).days
             result["tls"]["days_remaining"]=days
-            if days<30: findings.append(Finding("TLS-EXPIRY","TLS certificate expires soon","medium" if days>=0 else "high","TLS",f"{days} days remaining","Renew the certificate and automate renewal.",host))
+            if days<30: findings.append(Finding("TLS-EXPIRY","TLS certificate expires soon","medium" if days>=0 else "high","TLS",f"{days} days remaining, expires {na}","Renew the certificate and automate renewal.",host,confidence="high",verified=True,verification="Expiry read from the certificate presented in the TLS handshake."))
         except Exception: pass
-    findings.sort(key=lambda f:(SEV_SCORE.get(f.severity,0),f.cvss or 0,f.kev),reverse=True)
+    findings=dedupe_findings(findings)
+    findings.sort(key=lambda f:(SEV_SCORE.get(f.severity,0)*CONF_WEIGHT.get(f.confidence,0.6),f.cvss or 0,f.kev),reverse=True)
     result["findings"]=[asdict(x) for x in findings]
-    result["score"]=max(0,100-sum(SEV_SCORE.get(f.severity,0) for f in findings))
+    result["score"]=risk_score(findings)
     result["finished_at"]=datetime.now(timezone.utc).isoformat()
     return result
 
@@ -297,7 +550,11 @@ def markdown_report(r:dict)->str:
         if f.get("cvss") is not None: extra.append(f"CVSS {f['cvss']}")
         if f.get("kev"): extra.append("CISA KEV")
         if f.get("epss") is not None: extra.append(f"EPSS {f['epss']:.1%}")
-        lines += [f"### [{f['severity'].upper()}] {f['title']} {' '.join(extra)}",f"Evidence: {f['evidence']}",f"Fix: {f['recommendation']}",f"URL: {f['url']}",""]
+        lines += [f"### [{f['severity'].upper()}] {f['title']} {' '.join(extra)}",
+                  f"Confidence: {f.get('confidence','medium')}  Verified: {'yes' if f.get('verified') else 'no'}",
+                  f"Evidence: {f['evidence']}"]
+        if f.get("verification"): lines.append(f"Verification: {f['verification']}")
+        lines += [f"Fix: {f['recommendation']}",f"URL: {f['url']}",""]
     if r.get("subdomain_map"):
         lines += ["## Subdomain map","```",render_subdomain_map(r["subdomain_map"]),"```",""]
     if r.get("live_cve_feed"):
@@ -306,8 +563,8 @@ def markdown_report(r:dict)->str:
     return "\n".join(lines)+"\n"
 
 def html_report(r:dict)->str:
-    rows="".join(f"<tr><td>{html.escape(f['severity'])}</td><td>{html.escape(f['title'])}</td><td>{html.escape(f['evidence'])}</td><td>{html.escape(f['recommendation'])}</td></tr>" for f in r["findings"])
-    return f"<!doctype html><html><head><meta charset='utf-8'><title>HexHunt report</title><style>body{{font-family:system-ui;margin:40px}}table{{border-collapse:collapse}}td,th{{border:1px solid #ccc;padding:8px}}</style></head><body><h1>HexHunt report</h1><p>{html.escape(r['target'])} Score {r['score']}/100</p><h2>Subdomain map</h2><pre>{html.escape(render_subdomain_map(r.get('subdomain_map') or {}))}</pre><table><tr><th>Severity</th><th>Finding</th><th>Evidence</th><th>Fix</th></tr>{rows}</table></body></html>"
+    rows="".join(f"<tr><td>{html.escape(f['severity'])}</td><td>{html.escape(f.get('confidence',''))}{' verified' if f.get('verified') else ''}</td><td>{html.escape(f['title'])}</td><td>{html.escape(f['evidence'])}<br><em>{html.escape(f.get('verification',''))}</em></td><td>{html.escape(f['recommendation'])}</td></tr>" for f in r["findings"])
+    return f"<!doctype html><html><head><meta charset='utf-8'><title>HexHunt report</title><style>body{{font-family:system-ui;margin:40px}}table{{border-collapse:collapse}}td,th{{border:1px solid #ccc;padding:8px}}</style></head><body><h1>HexHunt report</h1><p>{html.escape(r['target'])} Score {r['score']}/100</p><h2>Subdomain map</h2><pre>{html.escape(render_subdomain_map(r.get('subdomain_map') or {}))}</pre><table><tr><th>Severity</th><th>Confidence</th><th>Finding</th><th>Evidence</th><th>Fix</th></tr>{rows}</table></body></html>"
 
 # ---------- Live CVE feed ----------
 def _nvd_entry(item):

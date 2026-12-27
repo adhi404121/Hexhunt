@@ -3,7 +3,7 @@ requires=["setuptools>=68"]
 build-backend="setuptools.build_meta"
 [project]
 name="hexhunt"
-version="1.1.0"
+version="1.2.0"
 description="Authorized terminal web security hunting tool with CVE, CVSS, KEV and EPSS intelligence"
 readme="README.md"
 requires-python=">=3.10"

@@ -30,13 +30,33 @@ It is inspired by modular security frameworks and CVE intelligence maps, but the
 - Subdomain map, certificate transparency subdomains as a tree with resolved addresses
 - Screenshot report card, a shareable PNG summary, SVG when Pillow is not installed
 - Terminal, JSON, Markdown and HTML reports
-- A simple risk score from 0 to 100
+- A confidence weighted risk score from 0 to 100, so low confidence hints barely move it
+- Every finding carries confidence, verified status, evidence and how it was verified
 
 ## Safety rules
 
 Only use HexHunt on systems you own, or on in-scope assets in an authorized bug bounty or penetration testing program such as HackerOne or Intigriti. Always check the program scope, rules, rate limits and safe harbor terms before you run it, and never test out-of-scope assets.
 
 CVE matches are leads, not proof. A product name or version found in a page can be old, custom, backported or wrong. Confirm the exact version and vendor advisory before reporting a vulnerability.
+
+## False positive controls
+
+HexHunt is built to stay quiet unless the evidence is real.
+
+- Every finding shows confidence (high, medium or low), whether it was verified, the evidence, and the verification method in terminal, JSON, Markdown and HTML reports.
+- Sensitive paths need a content signature, for example a git HEAD ref or environment assignments, and must differ from a soft 404 baseline. Single page apps that return 200 for every path do not produce exposed file findings. File bodies are never stored in reports.
+- CVE findings require a detected exact version inside an NVD CPE vulnerable range for that product. Keyword search hits and unversioned technology produce no CVE findings.
+- Technology fingerprinting uses headers, generator tags, asset paths, cookies and framework markers only. A product name mentioned in article text is not a detection.
+- CSP unsafe checks parse directives and only count script-src or default-src. unsafe-inline in style-src is not reported as script risk.
+- CORS is verified with a real foreign Origin request. Reflected origin with credentials is high, wildcard with credentials is low because browsers reject that combination.
+- Cookies are parsed per Set-Cookie header by attribute. A flag word inside a cookie value does not count, and HttpOnly and SameSite are only checked on session like cookies.
+- Missing security headers are only reported on real page responses, never on WAF or error pages, and are confirmed with a second request. Frame protection accepts CSP frame-ancestors, and HSTS is only checked on HTTPS.
+- Mixed content counts subresources only, not plain http anchor links.
+- Reflection needs two different canaries, absent from the original page, reflected in HTML. It is reported as info, never as proven XSS.
+- CSRF form hints and advertised HTTP methods are info level, low confidence and not verified, because JavaScript tokens and header checks cannot be seen statically. TRACE is only reported when a TRACE request actually returns 200.
+- Version disclosure needs an actual version number. A bare server name is not reported.
+- Open sensitive ports are confirmed with a second TCP connection.
+- Duplicate findings are removed and the score is weighted by confidence.
 
 ## Requirements
 
@@ -201,15 +221,17 @@ Surface: 12 endpoints, 3 parameters, 1 forms, 0 subdomains
 
 Findings
 [MEDIUM  ] Content Security Policy missing
-           content-security-policy header not present
+           confidence high, verified
+           content-security-policy absent on HTTP 200 response from https://example.com/
+           Verified by: Absent on the page response and on a confirmation request.
            Fix: Add a restrictive CSP and test it in report-only mode first.
 ```
 
 ## How CVE ranking works
 
-1. HexHunt fingerprints public technology and version signals.
-2. It searches the National Vulnerability Database for matching products.
-3. It keeps high CVSS results and known exploited results.
+1. HexHunt fingerprints public technology from strong signals only.
+2. Technology without an exact detected version is skipped for CVE matching.
+3. It searches the National Vulnerability Database, then keeps only CVEs whose CPE configuration names that product with the detected version inside the vulnerable range.
 4. It checks CISA KEV for exploitation in the wild.
 5. It checks FIRST EPSS for exploitation likelihood.
 6. It sorts KEV first, then CVSS, then EPSS.

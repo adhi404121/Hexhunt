@@ -1,0 +1,16 @@
+[build-system]
+requires=["setuptools>=68"]
+build-backend="setuptools.build_meta"
+[project]
+name="hexhunt"
+version="1.0.0"
+description="Authorized terminal web security hunting tool with CVE, CVSS, KEV and EPSS intelligence"
+readme="README.md"
+requires-python=">=3.10"
+license={text="MIT"}
+authors=[{name="adhi404121"}]
+keywords=["security","bug-bounty","cve","cvss","recon","web-security"]
+[project.scripts]
+hexhunt="hexhunt.cli:main"
+[tool.setuptools.packages.find]
+include=["hexhunt*"]
